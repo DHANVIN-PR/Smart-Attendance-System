@@ -7,6 +7,10 @@ exports.getTeachers = (req, res) => {
     const departments = store.getCollection('departments');
     const subjects = store.getCollection('subjects');
 
+    if (req.user && req.user.role === 'teacher') {
+      teachers = teachers.filter(t => t.id === req.user.id || t.uid === req.user.uid || t.email.toLowerCase() === req.user.email?.toLowerCase());
+    }
+
     teachers = teachers.map(t => {
       const dept = departments.find(d => d.id === t.departmentId);
       const assignedSubjects = subjects.filter(s => s.teacherId === t.id || (t.subjectIds && t.subjectIds.includes(s.id)));
@@ -49,7 +53,8 @@ exports.getTeachers = (req, res) => {
 exports.getTeacherById = (req, res) => {
   try {
     const { id } = req.params;
-    const teacher = store.findById('teachers', id);
+    const allTeachers = store.getCollection('teachers');
+    const teacher = allTeachers.find(t => t.id === id || t.uid === id);
     if (!teacher) {
       return res.status(404).json({ success: false, message: 'Teacher not found' });
     }
@@ -74,14 +79,30 @@ exports.getTeacherById = (req, res) => {
 // Teacher Dashboard Summary
 exports.getTeacherDashboard = (req, res) => {
   try {
-    const teacherId = req.query.teacherId || 'teach_1'; // Default or logged in teacher
-    const teacher = store.findById('teachers', teacherId) || store.getCollection('teachers')[0];
+    const allTeachers = store.getCollection('teachers');
+    const reqTeacherId = req.query.teacherId || (req.user ? req.user.id : null);
+    
+    let teacher = null;
+    if (req.user && req.user.role === 'teacher') {
+      teacher = allTeachers.find(t => t.id === req.user.id || t.uid === req.user.uid || t.email.toLowerCase() === req.user.email?.toLowerCase());
+    }
+    if (!teacher && reqTeacherId) {
+      teacher = allTeachers.find(t => t.id === reqTeacherId || t.uid === reqTeacherId);
+    }
+    if (!teacher) {
+      teacher = allTeachers[0];
+    }
+
     const subjects = store.getCollection('subjects').filter(s => s.teacherId === teacher.id || (teacher.subjectIds && teacher.subjectIds.includes(s.id)));
-    const sessions = store.getCollection('attendanceSessions').filter(sess => sess.teacherId === teacher.id);
+    const sessions = store.getCollection('attendanceSessions').filter(sess => sess.teacherId === teacher.id || sess.teacherId === teacher.uid);
     const students = store.getCollection('students');
 
     const totalClasses = sessions.length;
-    const totalEnrolled = students.length;
+    // Count distinct students enrolled in teacher's assigned subjects
+    const assignedStudentIds = new Set();
+    subjects.forEach(s => (s.studentIds || []).forEach(stId => assignedStudentIds.add(stId)));
+    
+    const enrolledStudents = students.filter(st => assignedStudentIds.has(st.id) || assignedStudentIds.has(st.uid) || subjects.some(sub => sub.departmentId === st.departmentId));
 
     return res.json({
       success: true,
@@ -89,15 +110,16 @@ exports.getTeacherDashboard = (req, res) => {
       stats: {
         totalSubjects: subjects.length,
         totalClassesConducted: totalClasses,
-        totalEnrolledStudents: totalEnrolled,
+        totalEnrolledStudents: enrolledStudents.length,
         averageAttendanceRate: 92.4
       },
       assignedSubjects: subjects.map(s => {
         const dept = store.findById('departments', s.departmentId);
+        const subjEnrolled = students.filter(st => (s.studentIds && (s.studentIds.includes(st.id) || s.studentIds.includes(st.uid))) || st.departmentId === s.departmentId);
         return {
           ...s,
           departmentName: dept ? dept.name : 'N/A',
-          enrolledCount: students.filter(st => st.departmentId === s.departmentId).length
+          enrolledCount: subjEnrolled.length
         };
       }),
       recentSessions: sessions.slice(0, 5)
@@ -110,24 +132,39 @@ exports.getTeacherDashboard = (req, res) => {
 // Teacher Assigned Subjects
 exports.getTeacherSubjects = (req, res) => {
   try {
-    const teacherId = req.query.teacherId || 'teach_1';
-    const teacher = store.findById('teachers', teacherId) || store.getCollection('teachers')[0];
+    const allTeachers = store.getCollection('teachers');
+    const reqTeacherId = req.query.teacherId || (req.user ? req.user.id : null);
+    
+    let teacher = null;
+    if (req.user && req.user.role === 'teacher') {
+      teacher = allTeachers.find(t => t.id === req.user.id || t.uid === req.user.uid || t.email.toLowerCase() === req.user.email?.toLowerCase());
+    }
+    if (!teacher && reqTeacherId) {
+      teacher = allTeachers.find(t => t.id === reqTeacherId || t.uid === reqTeacherId);
+    }
+    if (!teacher) {
+      teacher = allTeachers[0];
+    }
+
     const subjects = store.getCollection('subjects').filter(s => s.teacherId === teacher.id || (teacher.subjectIds && teacher.subjectIds.includes(s.id)));
     const students = store.getCollection('students');
     const departments = store.getCollection('departments');
 
     const result = subjects.map(s => {
       const dept = departments.find(d => d.id === s.departmentId);
-      const enrolled = students.filter(st => st.departmentId === s.departmentId);
+      const enrolled = students.filter(st => (s.studentIds && (s.studentIds.includes(st.id) || s.studentIds.includes(st.uid))) || (st.subjectIds && st.subjectIds.includes(s.id)) || st.departmentId === s.departmentId);
       return {
         ...s,
         departmentName: dept ? dept.name : 'Unassigned',
         enrolledCount: enrolled.length,
         roster: enrolled.map(st => ({
           id: st.id,
+          uid: st.uid,
           name: st.name,
           rollNo: st.rollNo,
           faceRegistered: st.faceRegistered,
+          facePhoto: st.facePhoto,
+          faceEmbedding: st.faceEmbedding,
           attendanceRate: st.attendanceRate
         }))
       };
@@ -145,7 +182,7 @@ exports.getTeacherSubjects = (req, res) => {
 
 exports.addTeacher = (req, res) => {
   try {
-    const { name, teacherId, email, phone, departmentId, designation, subjectIds } = req.body;
+    const { name, teacherId, email, phone, departmentId, designation, subjectIds, uid } = req.body;
 
     if (!name || !teacherId || !email || !departmentId) {
       return res.status(400).json({ success: false, message: 'Name, Teacher ID, Email, and Department are required.' });
@@ -156,7 +193,10 @@ exports.addTeacher = (req, res) => {
       return res.status(400).json({ success: false, message: `Teacher with ID ${teacherId} already exists.` });
     }
 
+    const teacherUid = uid || `uid_teach_${Date.now()}`;
+
     const newTeacher = store.addItem('teachers', {
+      uid: teacherUid,
       teacherId,
       name,
       email,

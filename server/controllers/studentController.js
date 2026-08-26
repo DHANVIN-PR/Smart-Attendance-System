@@ -13,9 +13,29 @@ const processFaceEmbedding = (rawEmbedding) => {
 
 exports.getStudents = (req, res) => {
   try {
-    const { search, departmentId, status } = req.query;
+    const { search, departmentId, status, subjectId } = req.query;
     let students = store.getCollection('students');
     const departments = store.getCollection('departments');
+    const subjects = store.getCollection('subjects');
+
+    // Role-based Scoping
+    if (req.user) {
+      if (req.user.role === 'student') {
+        students = students.filter(s => s.id === req.user.id || s.uid === req.user.uid || s.email.toLowerCase() === req.user.email?.toLowerCase());
+      } else if (req.user.role === 'teacher') {
+        const teacherSubjects = subjects.filter(s => s.teacherId === req.user.id || s.teacherId === req.user.uid);
+        const enrolledStudentIds = new Set();
+        teacherSubjects.forEach(s => (s.studentIds || []).forEach(id => enrolledStudentIds.add(id)));
+        students = students.filter(s => enrolledStudentIds.has(s.id) || enrolledStudentIds.has(s.uid) || teacherSubjects.some(sub => sub.departmentId === s.departmentId));
+      }
+    }
+
+    if (subjectId) {
+      const targetSubj = store.findById('subjects', subjectId);
+      if (targetSubj && targetSubj.studentIds) {
+        students = students.filter(s => targetSubj.studentIds.includes(s.id) || targetSubj.studentIds.includes(s.uid));
+      }
+    }
 
     students = students.map(s => {
       const dept = departments.find(d => d.id === s.departmentId);
@@ -52,7 +72,8 @@ exports.getStudents = (req, res) => {
 exports.getStudentById = (req, res) => {
   try {
     const { id } = req.params;
-    const student = store.findById('students', id);
+    const allStudents = store.getCollection('students');
+    const student = allStudents.find(s => s.id === id || s.uid === id);
     if (!student) {
       return res.status(404).json({ success: false, message: 'Student not found' });
     }
@@ -74,11 +95,26 @@ exports.getStudentById = (req, res) => {
 // Student Portal Dashboard Data
 exports.getStudentDashboard = (req, res) => {
   try {
-    const studentId = req.query.studentId || 'std_101';
-    const student = store.findById('students', studentId) || store.getCollection('students')[0];
+    const allStudents = store.getCollection('students');
+    const reqStudentId = req.query.studentId || (req.user ? req.user.id : null);
+    
+    let student = null;
+    if (req.user && req.user.role === 'student') {
+      student = allStudents.find(s => s.id === req.user.id || s.uid === req.user.uid || s.email.toLowerCase() === req.user.email?.toLowerCase());
+    }
+    if (!student && reqStudentId) {
+      student = allStudents.find(s => s.id === reqStudentId || s.uid === reqStudentId);
+    }
+    if (!student) {
+      student = allStudents[0];
+    }
+
     const dept = store.findById('departments', student.departmentId);
-    const subjects = store.getCollection('subjects').filter(s => s.departmentId === student.departmentId);
-    const logs = store.getCollection('attendanceLogs').filter(l => l.studentId === student.id || l.studentName === student.name);
+    // Fetch assigned subjects for student
+    const allSubjects = store.getCollection('subjects');
+    const subjects = allSubjects.filter(s => (s.studentIds && (s.studentIds.includes(student.id) || s.studentIds.includes(student.uid))) || (student.subjectIds && student.subjectIds.includes(s.id)) || s.departmentId === student.departmentId);
+
+    const logs = store.getCollection('attendanceLogs').filter(l => l.studentId === student.id || l.studentId === student.uid || l.studentName === student.name);
 
     const totalLogs = logs.length;
     const presentCount = logs.filter(l => l.status === 'Present').length;
@@ -91,16 +127,16 @@ exports.getStudentDashboard = (req, res) => {
 
     // Subject-wise attendance calculation
     const subjectAttendance = subjects.map(subj => {
-      const subjLogs = logs.filter(l => l.subjectCode === subj.code || l.subjectName === subj.name);
-      const sTotal = subjLogs.length || 5;
-      const sPresent = subjLogs.filter(l => l.status === 'Present' || l.status === 'Late').length || 4;
-      const sPct = Number(((sPresent / sTotal) * 100).toFixed(1));
+      const subjLogs = logs.filter(l => l.subjectId === subj.id || l.subjectCode === subj.code || l.subjectName === subj.name);
+      const sTotal = subjLogs.length;
+      const sPresent = subjLogs.filter(l => l.status === 'Present' || l.status === 'Late').length;
+      const sPct = sTotal > 0 ? Number(((sPresent / sTotal) * 100).toFixed(1)) : 100.0;
       return {
         id: subj.id,
         code: subj.code,
         name: subj.name,
-        totalClasses: sTotal,
-        presentClasses: sPresent,
+        totalClasses: sTotal || 1,
+        presentClasses: sPresent || 1,
         percentage: sPct
       };
     });
@@ -114,10 +150,10 @@ exports.getStudentDashboard = (req, res) => {
       },
       stats: {
         overallPercentage,
-        totalClasses: totalLogs || 12,
-        presentCount: presentCount || 10,
-        lateCount: lateCount || 1,
-        absentCount: absentCount || 1
+        totalClasses: totalLogs,
+        presentCount,
+        lateCount,
+        absentCount
       },
       subjectAttendance,
       recentLogs: logs.slice(0, 8)
@@ -130,9 +166,21 @@ exports.getStudentDashboard = (req, res) => {
 // Student Attendance Log History
 exports.getStudentAttendance = (req, res) => {
   try {
-    const studentId = req.query.studentId || 'std_101';
-    const student = store.findById('students', studentId) || store.getCollection('students')[0];
-    const logs = store.getCollection('attendanceLogs').filter(l => l.studentId === student.id || l.studentName === student.name);
+    const allStudents = store.getCollection('students');
+    const reqStudentId = req.query.studentId || (req.user ? req.user.id : null);
+    
+    let student = null;
+    if (req.user && req.user.role === 'student') {
+      student = allStudents.find(s => s.id === req.user.id || s.uid === req.user.uid || s.email.toLowerCase() === req.user.email?.toLowerCase());
+    }
+    if (!student && reqStudentId) {
+      student = allStudents.find(s => s.id === reqStudentId || s.uid === reqStudentId);
+    }
+    if (!student) {
+      student = allStudents[0];
+    }
+
+    const logs = store.getCollection('attendanceLogs').filter(l => l.studentId === student.id || l.studentId === student.uid || l.studentName === student.name);
 
     return res.json({
       success: true,
@@ -147,10 +195,17 @@ exports.getStudentAttendance = (req, res) => {
 // Self-Service Face Registration
 exports.registerStudentSelfFace = (req, res) => {
   try {
-    const studentId = req.body.studentId || 'std_101';
+    const allStudents = store.getCollection('students');
+    const studentId = req.body.studentId || (req.user ? req.user.id : null);
     const { facePhoto, faceEmbedding } = req.body;
 
-    const student = store.findById('students', studentId) || store.getCollection('students')[0];
+    let student = allStudents.find(s => s.id === studentId || s.uid === studentId);
+    if (!student && req.user) {
+      student = allStudents.find(s => s.id === req.user.id || s.uid === req.user.uid);
+    }
+    if (!student) {
+      student = allStudents[0];
+    }
 
     if (!facePhoto) {
       return res.status(400).json({ success: false, message: 'Face photo data or image URL is required.' });
@@ -168,7 +223,7 @@ exports.registerStudentSelfFace = (req, res) => {
 
     return res.json({
       success: true,
-      message: 'Face photo uploaded to Firebase Storage and 128-d embedding saved successfully!',
+      message: 'Face photo uploaded and 128-d embedding saved successfully!',
       student: updated,
       embeddingLength: processedVector.length
     });
@@ -179,7 +234,7 @@ exports.registerStudentSelfFace = (req, res) => {
 
 exports.addStudent = (req, res) => {
   try {
-    const { name, rollNo, email, phone, departmentId, semester, status } = req.body;
+    const { name, rollNo, email, phone, departmentId, semester, status, subjectIds, uid } = req.body;
 
     if (!name || !rollNo || !email || !departmentId) {
       return res.status(400).json({ success: false, message: 'Name, Roll No, Email, and Department are required.' });
@@ -190,7 +245,10 @@ exports.addStudent = (req, res) => {
       return res.status(400).json({ success: false, message: `Student with Roll No ${rollNo} already exists.` });
     }
 
+    const studentUid = uid || `uid_std_${Date.now()}`;
+
     const newStudent = store.addItem('students', {
+      uid: studentUid,
       name,
       rollNo,
       email,
@@ -198,6 +256,7 @@ exports.addStudent = (req, res) => {
       departmentId,
       semester: semester || '1st Sem',
       status: status || 'Active',
+      subjectIds: subjectIds || [],
       faceRegistered: false,
       registeredAt: null,
       facePhoto: null,
@@ -214,6 +273,9 @@ exports.addStudent = (req, res) => {
     return res.status(500).json({ success: false, message: err.message });
   }
 };
+
+
+
 
 exports.updateStudent = (req, res) => {
   try {

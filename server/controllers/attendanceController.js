@@ -109,7 +109,7 @@ exports.getRecentSessions = (_req, res) => {
 // 1. Start Session
 exports.startLiveSession = (req, res) => {
   try {
-    const { subjectId, teacherId } = req.body;
+    const { subjectId } = req.body;
     if (!subjectId) {
       return res.status(400).json({ success: false, message: 'subjectId is required.' });
     }
@@ -119,8 +119,26 @@ exports.startLiveSession = (req, res) => {
       return res.status(404).json({ success: false, message: 'Subject not found.' });
     }
 
-    const teacher = store.findById('teachers', teacherId || subject.teacherId) || store.getCollection('teachers')[0];
-    const enrolledStudents = store.getCollection('students').filter(st => st.departmentId === subject.departmentId && st.status === 'Active');
+    // Resolve teacher from the authenticated user (not from body to prevent spoofing)
+    const requestingTeacherId = req.user ? req.user.id : null;
+    const teachers = store.getCollection('teachers');
+    const teacher = (requestingTeacherId && teachers.find(t => t.id === requestingTeacherId || t.uid === requestingTeacherId))
+      || store.findById('teachers', subject.teacherId)
+      || teachers[0];
+
+    // Verify teacher is assigned to this subject (teachers cannot start sessions for other teachers' subjects)
+    if (req.user && req.user.role === 'teacher') {
+      const isAssigned = subject.teacherId === teacher?.id || (teacher?.subjectIds || []).includes(subjectId);
+      if (!isAssigned) {
+        return res.status(403).json({ success: false, message: 'You are not assigned to teach this subject.' });
+      }
+    }
+
+    // Get enrolled students — prefer explicit studentIds list, fallback to department
+    const allStudents = store.getCollection('students');
+    const enrolledStudents = subject.studentIds && subject.studentIds.length > 0
+      ? allStudents.filter(st => subject.studentIds.includes(st.id) || subject.studentIds.includes(st.uid))
+      : allStudents.filter(st => st.departmentId === subject.departmentId && st.status === 'Active');
 
     const newSession = store.addItem('attendanceSessions', {
       subjectId: subject.id,
@@ -181,10 +199,14 @@ exports.scanLiveFace = (req, res) => {
       return res.status(404).json({ success: false, message: 'Active session not found.' });
     }
 
-    const enrolled = store.getCollection('students').filter(st => {
+    const enrolled = (() => {
       const subj = store.findById('subjects', sessionRecord.subjectId);
-      return subj && st.departmentId === subj.departmentId;
-    });
+      const allStudents = store.getCollection('students');
+      if (subj && subj.studentIds && subj.studentIds.length > 0) {
+        return allStudents.filter(st => subj.studentIds.includes(st.id) || subj.studentIds.includes(st.uid));
+      }
+      return allStudents.filter(st => subj && st.departmentId === subj.departmentId);
+    })();
 
     let matchedStudent = null;
     let confidenceScore = 95.0;
@@ -260,10 +282,13 @@ exports.scanLiveFace = (req, res) => {
     const newLog = store.addItem('attendanceLogs', {
       sessionId: sessionRecord.id,
       studentId: matchedStudent.id,
+      studentUid: matchedStudent.uid || matchedStudent.id,
       studentName: matchedStudent.name,
       rollNo: matchedStudent.rollNo,
+      subjectId: sessionRecord.subjectId,
       subjectName: subj ? subj.name : 'Curriculum Subject',
       subjectCode: subj ? subj.code : 'N/A',
+      teacherId: sessionRecord.teacherId,
       departmentName: dept ? dept.name : 'Department',
       date: new Date().toISOString().split('T')[0],
       time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -327,7 +352,10 @@ exports.stopLiveSession = (req, res) => {
     }
 
     const subj = store.findById('subjects', sessionRecord.subjectId);
-    const enrolledStudents = store.getCollection('students').filter(st => subj && st.departmentId === subj.departmentId && st.status === 'Active');
+    const allStudents = store.getCollection('students');
+    const enrolledStudents = subj && subj.studentIds && subj.studentIds.length > 0
+      ? allStudents.filter(st => subj.studentIds.includes(st.id) || subj.studentIds.includes(st.uid))
+      : allStudents.filter(st => subj && st.departmentId === subj.departmentId && st.status === 'Active');
     const existingLogs = store.getCollection('attendanceLogs').filter(l => l.sessionId === sessionId);
 
     const presentStudentIds = new Set(existingLogs.map(l => l.studentId));
@@ -340,10 +368,13 @@ exports.stopLiveSession = (req, res) => {
         store.addItem('attendanceLogs', {
           sessionId: sessionRecord.id,
           studentId: st.id,
+          studentUid: st.uid || st.id,
           studentName: st.name,
           rollNo: st.rollNo,
+          subjectId: sessionRecord.subjectId,
           subjectName: subj ? subj.name : 'Subject',
           subjectCode: subj ? subj.code : 'N/A',
+          teacherId: sessionRecord.teacherId,
           departmentName: dept ? dept.name : 'Department',
           date: sessionRecord.date,
           time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),

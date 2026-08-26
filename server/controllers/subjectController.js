@@ -70,20 +70,38 @@ exports.deleteDepartment = (req, res) => {
 // --- SUBJECTS ---
 exports.getSubjects = (req, res) => {
   try {
-    const { search, departmentId } = req.query;
+    const { search, departmentId, teacherId, studentId } = req.query;
     let subjects = store.getCollection('subjects');
     const departments = store.getCollection('departments');
     const teachers = store.getCollection('teachers');
+    const students = store.getCollection('students');
+
+    // Role-based scoping if req.user is set
+    if (req.user) {
+      if (req.user.role === 'teacher') {
+        const teacher = teachers.find(t => t.uid === req.user.uid || t.id === req.user.id);
+        const tId = teacher ? teacher.id : req.user.id;
+        subjects = subjects.filter(s => s.teacherId === tId || (teacher && teacher.subjectIds && teacher.subjectIds.includes(s.id)));
+      } else if (req.user.role === 'student') {
+        const student = students.find(st => st.uid === req.user.uid || st.id === req.user.id);
+        const sId = student ? student.id : req.user.id;
+        subjects = subjects.filter(s => (s.studentIds && s.studentIds.includes(sId)) || (student && student.subjectIds && student.subjectIds.includes(s.id)));
+      }
+    }
 
     subjects = subjects.map(s => {
       const dept = departments.find(d => d.id === s.departmentId);
       const teacher = teachers.find(t => t.id === s.teacherId || (t.subjectIds && t.subjectIds.includes(s.id)));
+      const assignedStudentObjects = (s.studentIds || []).map(stdId => students.find(st => st.id === stdId || st.uid === stdId)).filter(Boolean);
+
       return {
         ...s,
         departmentName: dept ? dept.name : 'Unassigned',
         departmentCode: dept ? dept.code : 'N/A',
         teacherName: teacher ? teacher.name : 'Unassigned Teacher',
-        teacherId: teacher ? teacher.id : null
+        teacherId: teacher ? teacher.id : null,
+        studentCount: assignedStudentObjects.length,
+        roster: assignedStudentObjects
       };
     });
 
@@ -99,6 +117,14 @@ exports.getSubjects = (req, res) => {
       subjects = subjects.filter(s => s.departmentId === departmentId);
     }
 
+    if (teacherId) {
+      subjects = subjects.filter(s => s.teacherId === teacherId);
+    }
+
+    if (studentId) {
+      subjects = subjects.filter(s => s.studentIds && s.studentIds.includes(studentId));
+    }
+
     return res.json({ success: true, count: subjects.length, subjects });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
@@ -107,7 +133,7 @@ exports.getSubjects = (req, res) => {
 
 exports.addSubject = (req, res) => {
   try {
-    const { name, code, departmentId, credits, semester, teacherId } = req.body;
+    const { name, code, departmentId, credits, semester, teacherId, studentIds } = req.body;
     if (!name || !code || !departmentId) {
       return res.status(400).json({ success: false, message: 'Subject Name, Code, and Department are required.' });
     }
@@ -118,7 +144,8 @@ exports.addSubject = (req, res) => {
       departmentId,
       credits: Number(credits) || 3,
       semester: semester || '1st Sem',
-      teacherId: teacherId || null
+      teacherId: teacherId || null,
+      studentIds: Array.isArray(studentIds) ? studentIds : []
     });
 
     if (teacherId) {
@@ -209,3 +236,48 @@ exports.assignSubjectToTeacher = (req, res) => {
     return res.status(500).json({ success: false, message: err.message });
   }
 };
+
+// Assign students to subject
+exports.assignStudentsToSubject = (req, res) => {
+  try {
+    const { subjectId, studentIds } = req.body;
+
+    if (!subjectId || !Array.isArray(studentIds)) {
+      return res.status(400).json({ success: false, message: 'subjectId and array of studentIds are required.' });
+    }
+
+    const subject = store.findById('subjects', subjectId);
+    if (!subject) {
+      return res.status(404).json({ success: false, message: 'Subject not found' });
+    }
+
+    // Update subject's assigned studentIds
+    const updatedSubj = store.updateItem('subjects', subjectId, { studentIds });
+
+    // Also sync subjectIds array on each student
+    const allStudents = store.getCollection('students');
+    allStudents.forEach(st => {
+      let stSubjIds = st.subjectIds || [];
+      if (studentIds.includes(st.id) || studentIds.includes(st.uid)) {
+        if (!stSubjIds.includes(subjectId)) {
+          stSubjIds.push(subjectId);
+          store.updateItem('students', st.id, { subjectIds: stSubjIds });
+        }
+      } else {
+        if (stSubjIds.includes(subjectId)) {
+          stSubjIds = stSubjIds.filter(id => id !== subjectId);
+          store.updateItem('students', st.id, { subjectIds: stSubjIds });
+        }
+      }
+    });
+
+    return res.json({
+      success: true,
+      message: `Assigned ${studentIds.length} students to subject ${subject.name}`,
+      subject: updatedSubj
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+

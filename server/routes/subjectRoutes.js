@@ -1,20 +1,25 @@
 const express = require('express');
 const router = express.Router();
 const subjectController = require('../controllers/subjectController');
+const authMiddleware = require('../middleware/authMiddleware');
+const { requireRole } = require('../middleware/roleMiddleware');
 
-// Department endpoints
+router.use(authMiddleware);
+
+// Departments — admin write, all read
 router.get('/departments', subjectController.getDepartments);
-router.post('/departments', subjectController.addDepartment);
-router.put('/departments/:id', subjectController.updateDepartment);
-router.delete('/departments/:id', subjectController.deleteDepartment);
+router.post('/departments', requireRole('admin'), subjectController.addDepartment);
+router.put('/departments/:id', requireRole('admin'), subjectController.updateDepartment);
+router.delete('/departments/:id', requireRole('admin'), subjectController.deleteDepartment);
 
-// Subject endpoints
+// Subjects — scoped list, admin write
 router.get('/subjects', subjectController.getSubjects);
-router.post('/subjects', subjectController.addSubject);
-router.put('/subjects/:id', subjectController.updateSubject);
-router.delete('/subjects/:id', subjectController.deleteSubject);
+router.post('/subjects', requireRole('admin'), subjectController.addSubject);
+router.put('/subjects/:id', requireRole('admin'), subjectController.updateSubject);
+router.delete('/subjects/:id', requireRole('admin'), subjectController.deleteSubject);
 
-// Assign subject
-router.post('/assign-subject', subjectController.assignSubjectToTeacher);
+// Assignments — admin only
+router.post('/assign-subject', requireRole('admin'), subjectController.assignSubjectToTeacher);
+router.post('/assign-students', requireRole('admin'), subjectController.assignStudentsToSubject);
 
 module.exports = router;
